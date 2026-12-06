@@ -26,7 +26,9 @@ jobs:
         && !github.event.issue.pull_request
         && github.event.comment.user.type != 'Bot'
         && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
-        && contains(github.event.issue.labels.*.name, 'claude:question'))
+        && (contains(github.event.issue.labels.*.name, 'claude:question')
+          || contains(github.event.issue.labels.*.name, 'claude:bloque')
+          || contains(github.event.comment.body, '@claude')))
     runs-on: ubuntu-latest
     timeout-minutes: 150
     concurrency:
@@ -50,6 +52,18 @@ jobs:
         run: |
           echo "RESULT_DIR=$RUNNER_TEMP/claude-result" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/claude-result"
+
+      - name: Marquer l'issue « en cours »
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          R="${{ github.repository }}"
+          gh label create "claude:en-cours"    --color 1D76DB --description "Claude travaille dessus" -R "$R" --force >/dev/null
+          gh label create "claude:pr-ouverte"  --color 0E8A16 --description "PR de Claude prête à relire" -R "$R" --force >/dev/null
+          gh label create "claude:question"    --color FBCA04 --description "Claude attend une réponse" -R "$R" --force >/dev/null
+          gh label create "claude:bloque"      --color D93F0B --description "Claude bloqué, voir le commentaire" -R "$R" --force >/dev/null
+          gh issue edit "$ISSUE" -R "$R" --add-label "claude:en-cours" >/dev/null
+          for l in claude:question claude:bloque claude:pr-ouverte; do gh issue edit "$ISSUE" -R "$R" --remove-label "$l" >/dev/null 2>&1 || true; done
 
       - name: Claude traite l'issue
         id: claude
@@ -92,11 +106,11 @@ jobs:
               puis tes questions numérotées (3 au maximum), chacune avec la réponse que tu
               proposes par défaut. Termine par : « Répondez directement en commentaire, je reprends
               le travail dès votre réponse. »
-            - `gh label create "claude:question" --color FBCA04 --force` puis ajoute ce label à l'issue.
             - Écris `{"statut":"question"}` dans DOSSIER DE RÉSULTAT/resultat.json et ARRÊTE-TOI.
 
-            Si CLAIRE (ou si les réponses aux questions sont arrivées) :
-            - Retire le label `claude:question` s'il est présent.
+            Si CLAIRE (ou si les réponses aux questions / le contexte ajouté sont arrivés) :
+            - Les commentaires les plus récents de l'issue priment : ils apportent souvent
+              le contexte qui manquait (où modifier, quel dépôt, quel fichier).
             - Crée la branche `claude/issue-${{ env.ISSUE }}-<mots-clés-courts>` depuis la branche
               par défaut (ou reprends la branche existante).
             - Développe TOUTE la fonctionnalité, en respectant les conventions du dépôt.
@@ -131,12 +145,30 @@ jobs:
             Le même contenu, en Markdown, va dans le corps de la PR.
             Si tu ne peux pas aboutir (accès manquant, demande impossible…), écris le statut
             "bloque", explique pourquoi dans recap.html et en commentaire de l'issue en mentionnant
-            @${{ env.REVIEWER }}.
+            @${{ env.REVIEWER }}, dis ce qu'il faudrait pour débloquer. Les labels de suivi sont gérés par le workflow : n'y touche pas.
 
             RÈGLES ABSOLUES
             - Ne fusionne JAMAIS une PR, ne pousse JAMAIS sur la branche par défaut, ne crée
               aucune release, ne force jamais un push. La fusion est faite par ${{ env.REVIEWER }}.
             - Ne touche à aucun secret et n'en affiche aucun.
+
+      - name: Mettre à jour les labels de suivi
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          R="${{ github.repository }}"
+          statut=$(python3 -c 'import json,os;print(json.load(open(os.environ["RESULT_DIR"]+"/resultat.json")).get("statut",""))' 2>/dev/null || true)
+          case "$statut" in
+            pr) l="claude:pr-ouverte" ;;
+            question) l="claude:question" ;;
+            *) l="claude:bloque" ;;
+          esac
+          gh issue edit "$ISSUE" -R "$R" --remove-label "claude:en-cours" >/dev/null 2>&1 || true
+          gh issue edit "$ISSUE" -R "$R" --add-label "$l" >/dev/null
+          pr=$(python3 -c 'import json,os;print(json.load(open(os.environ["RESULT_DIR"]+"/resultat.json")).get("pr_numero") or "")' 2>/dev/null || true)
+          [ -n "$pr" ] && gh pr edit "$pr" -R "$R" --add-label "claude:pr-ouverte" >/dev/null 2>&1 || true
+          echo "Label : $l"
 
       - name: Envoyer l'e-mail de récap
         if: always()
